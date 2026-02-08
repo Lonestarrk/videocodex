@@ -1,31 +1,31 @@
 /**
- * VideoCodex - Full decoder pipeline (Phase 18)
+ * VideoCodex - Full decoder pipeline
  *
- * Decodes a bitstream produced by the VideoCodex encoder.
+ * Decodes bitstreams produced by the VideoCodex encoder.
  *
- * Pipeline:
- *   1. Parse NAL units sequentially (SPS, PPS, slice headers) using vcx_bs
- *   2. For each CTU: determine partition, decode leaf blocks
- *   3. For each leaf: CABAC decode coefficients, dequant, inverse transform,
- *      prediction + residual reconstruction
- *   4. In-loop filtering: deblocking
+ * Pipeline per leaf block:
+ *   1. Parse mode info from CABAC (intra_mode / skip / MV / CIIP)
+ *   2. Generate prediction (intra, inter, NN intra, or CIIP)
+ *   3. If not skip: CABAC decode coefficients, depquant dequant,
+ *      LFNST inverse, inverse DCT-2
+ *   4. Reconstruct: prediction + residual
  *
- * IMPORTANT: The encoder writes NAL units sequentially using vcx_bs_write_bits,
- * which packs bits contiguously. Start codes are NOT byte-aligned. Therefore
- * the decoder parses the bitstream sequentially using vcx_bs_read_bits,
- * reading NALs in the same order the encoder wrote them.
+ * Frame-level post-processing:
+ *   - Deblocking filter
+ *   - NN in-loop filter (if PPS flag set)
  *
- * The encoder's partition is variance-based on the source. Since the decoder
- * does not have the source, the decoder re-derives the partition from the
- * reconstructed pixels using the same partitioner logic. For I-frames on
- * uniform content the recon buffer starts as all-zeros (variance=0), so the
- * partitioner decides no-split -- matching the encoder.
+ * Bitstream syntax per leaf block (must match encoder):
+ *   [P-frame]  is_intra     (1 CABAC ctx bin)
+ *   [intra]    intra_mode   (7 bypass bins, unsigned 0-96)
+ *   [inter]    skip_flag    (1 CABAC ctx bin)
+ *   [inter !skip] ciip_flag (1 bypass bin)
+ *   [inter !skip] mv_x/mv_y (signed: 1 sign + 7 abs bypass bins each)
+ *   [if pps.perceptual_qp] delta_qp (signed: 1 sign + 4 abs bypass bins)
+ *   [if !skip] per-TB coefficient data
  */
 
 #include "vcx_internal.h"
 #include <math.h>
-
-/* ---- Decoder-local constants (mirror encoder) ---- */
 
 #define DEC_CTU_SIZE 64
 
@@ -34,12 +34,106 @@
 #define VCX_CTX_LAST_X      1
 #define VCX_CTX_LAST_Y      2
 #define VCX_CTX_ABS_LEVEL   3
-#define VCX_NUM_CTX_STATES  4
+#define VCX_CTX_INTRA_FLAG  4
+#define VCX_CTX_SKIP_FLAG   5
+#define VCX_NUM_CTX_STATES  6
 
-/* Dequantization tables (same as quant.c) */
+/* ---- CABAC bypass helpers ---- */
+
+static int cabac_read_fixed(vcx_cabac_ctx *c, int bits)
+{
+    int val = 0;
+    for (int i = bits - 1; i >= 0; i--) {
+        int bit = vcx_cabac_decode_bypass(c);
+        val |= (bit << i);
+    }
+    return val;
+}
+
+static int cabac_read_signed(vcx_cabac_ctx *c, int abs_bits)
+{
+    int sign = vcx_cabac_decode_bypass(c);
+    int abs_val = cabac_read_fixed(c, abs_bits);
+    return sign ? -abs_val : abs_val;
+}
+
+/* ---- Depquant state-dependent dequantization ---- */
+
+#define DEPQUANT_NUM_STATES 4
+
+static const int depquant_state_trans[DEPQUANT_NUM_STATES][2] = {
+    { 0, 2 }, { 2, 0 }, { 1, 3 }, { 3, 1 }
+};
+
+static const int depquant_state_quant[DEPQUANT_NUM_STATES] = { 0, 0, 1, 1 };
+
 static const int dequant_scale[6] = { 40, 45, 51, 57, 64, 72 };
 
-/* QP-based deblocking thresholds (same as encoder) */
+/**
+ * Compute dequantized value for one coefficient given the depquant state.
+ * Q0 (quantizer=0): level * step
+ * Q1 (quantizer=1): level * step + step/2
+ */
+static int depquant_dequant_one(int level, int quantizer,
+                                 int dq_scale, int dq_shift)
+{
+    int abs_level = (level < 0) ? -level : level;
+    int sign = (level < 0) ? -1 : (level > 0) ? 1 : 0;
+    int dq_val;
+
+    if (abs_level == 0) return 0;
+
+    if (dq_shift >= 0)
+        dq_val = abs_level * dq_scale << dq_shift;
+    else
+        dq_val = (abs_level * dq_scale + (1 << (-dq_shift - 1))) >> (-dq_shift);
+
+    if (quantizer == 1) {
+        int half_step;
+        if (dq_shift >= 0)
+            half_step = (dq_scale << dq_shift) / 2;
+        else {
+            half_step = (dq_scale / 2 + (1 << (-dq_shift - 1))) >> (-dq_shift);
+            if (half_step < 1) half_step = 1;
+        }
+        dq_val += half_step;
+    }
+
+    dq_val = sign * dq_val;
+    if (dq_val > 32767) dq_val = 32767;
+    else if (dq_val < -32768) dq_val = -32768;
+    return dq_val;
+}
+
+/**
+ * Dequantize a block using dependent quantization state machine.
+ * Processes coefficients in raster order, matching the encoder's
+ * depquant_trellis output ordering.
+ */
+static void depquant_dequantize(const int16_t *qcoeff, int16_t *dqcoeff,
+                                 int width, int height, int qp, int bit_depth)
+{
+    int n = width * height;
+    int qp_rem = qp % 6;
+    int qp_per = qp / 6;
+    int dq_scale_val = dequant_scale[qp_rem];
+    int dq_shift = qp_per - (bit_depth - 8);
+    int state = 0;
+
+    for (int i = 0; i < n; i++) {
+        int level = qcoeff[i];
+        int quantizer = depquant_state_quant[state];
+        dqcoeff[i] = (int16_t)depquant_dequant_one(
+            level, quantizer, dq_scale_val, dq_shift);
+
+        int abs_level = level < 0 ? -level : level;
+        int parity = abs_level & 1;
+        state = depquant_state_trans[state][parity];
+    }
+}
+
+/* ---- Deblocking thresholds ---- */
+
 static int dec_derive_beta(int qp)
 {
     if (qp < 16) return 0;
@@ -52,17 +146,12 @@ static int dec_derive_tc(int qp)
     return (qp - 12);
 }
 
-/* ---- Decoded SPS/PPS state ---- */
+/* ---- SPS / PPS state ---- */
 
 typedef struct {
-    int width;
-    int height;
-    int bit_depth;
-    int max_ctu_size;
-    int min_cu_size;
-    int max_tu_size;
-    int fps_num;
-    int fps_den;
+    int width, height, bit_depth;
+    int max_ctu_size, min_cu_size, max_tu_size;
+    int fps_num, fps_den;
     int valid;
 } dec_sps;
 
@@ -71,16 +160,16 @@ typedef struct {
     int deblock_enabled;
     int sao_enabled;
     int alf_enabled;
+    int nn_filter_enabled;
+    int perceptual_qp_enabled;
     int valid;
 } dec_pps;
 
-/* ---- SPS parsing ---- */
+/* ---- SPS / PPS parsing ---- */
 
 static void parse_sps(vcx_bs *bs, dec_sps *sps)
 {
-    uint32_t sps_id = vcx_bs_read_ue(bs);
-    (void)sps_id;
-
+    vcx_bs_read_ue(bs); /* sps_id */
     sps->width        = (int)vcx_bs_read_ue(bs);
     sps->height       = (int)vcx_bs_read_ue(bs);
     sps->bit_depth    = (int)vcx_bs_read_bits(bs, 4);
@@ -93,230 +182,271 @@ static void parse_sps(vcx_bs *bs, dec_sps *sps)
     sps->valid        = 1;
 }
 
-/* ---- PPS parsing ---- */
-
 static void parse_pps(vcx_bs *bs, dec_pps *pps)
 {
-    uint32_t pps_id  = vcx_bs_read_ue(bs);
-    uint32_t sps_ref = vcx_bs_read_ue(bs);
-    (void)pps_id;
-    (void)sps_ref;
+    vcx_bs_read_ue(bs); /* pps_id */
+    vcx_bs_read_ue(bs); /* sps_id ref */
 
     int32_t init_qp_minus26 = vcx_bs_read_se(bs);
-    pps->init_qp         = (int)(init_qp_minus26 + 26);
-    pps->deblock_enabled = (int)vcx_bs_read_bits(bs, 1);
-    pps->sao_enabled     = (int)vcx_bs_read_bits(bs, 1);
-    pps->alf_enabled     = (int)vcx_bs_read_bits(bs, 1);
-    pps->valid           = 1;
+    pps->init_qp              = (int)(init_qp_minus26 + 26);
+    pps->deblock_enabled      = (int)vcx_bs_read_bits(bs, 1);
+    pps->sao_enabled          = (int)vcx_bs_read_bits(bs, 1);
+    pps->alf_enabled          = (int)vcx_bs_read_bits(bs, 1);
+    pps->nn_filter_enabled    = (int)vcx_bs_read_bits(bs, 1);
+    pps->perceptual_qp_enabled = (int)vcx_bs_read_bits(bs, 1);
+    pps->valid                = 1;
 }
 
-/* ---- Dequantization (mirrors vcx_quant_fwd inverse) ---- */
+/* ---- Coefficient decoding ---- */
 
-static void dequantize_block(const int16_t *qcoeff, int16_t *dqcoeff,
-                              int width, int height, int qp, int bit_depth)
+static void decode_coefficients(vcx_cabac_ctx *cabac, uint8_t *ctx_states,
+                                 int16_t *qcoeff, int tx_size)
 {
-    int n = width * height;
-    int qp_rem = qp % 6;
-    int qp_per = qp / 6;
-    int dq_scale = dequant_scale[qp_rem];
-    int dq_shift = qp_per - (bit_depth - 8);
-    int i;
+    for (int j = 0; j < tx_size; j++) {
+        for (int i = 0; i < tx_size; i++) {
+            int sig = vcx_cabac_decode_bin(cabac,
+                          &ctx_states[VCX_CTX_SIG_FLAG]);
+            if (sig) {
+                int abs_level = 1;
+                for (int k = 0; k < 4; k++) {
+                    int more = vcx_cabac_decode_bin(cabac,
+                                   &ctx_states[VCX_CTX_ABS_LEVEL]);
+                    if (more)
+                        abs_level++;
+                    else
+                        break;
+                }
+                int sign_bit = vcx_cabac_decode_bypass(cabac);
+                qcoeff[j * tx_size + i] = (int16_t)(
+                    sign_bit ? -abs_level : abs_level);
+            } else {
+                qcoeff[j * tx_size + i] = 0;
+            }
+        }
+    }
+}
 
-    for (i = 0; i < n; i++) {
-        int level = qcoeff[i];
-        int dq_val;
+/* ---- Mode parsing ---- */
 
-        if (dq_shift >= 0)
-            dq_val = level * dq_scale << dq_shift;
-        else
-            dq_val = (level * dq_scale + (1 << (-dq_shift - 1))) >> (-dq_shift);
+typedef struct {
+    int is_intra;
+    int intra_mode;
+    int use_skip;
+    int is_ciip;
+    vcx_mv mv;
+} dec_block_mode;
 
-        if (dq_val > 32767) dq_val = 32767;
-        else if (dq_val < -32768) dq_val = -32768;
-        dqcoeff[i] = (int16_t)dq_val;
+static void parse_block_mode(vcx_cabac_ctx *cabac, uint8_t *ctx_states,
+                              int frame_type, dec_block_mode *mode)
+{
+    mode->is_intra = 1;
+    mode->intra_mode = VCX_INTRA_DC;
+    mode->use_skip = 0;
+    mode->is_ciip = 0;
+    mode->mv.x = 0;
+    mode->mv.y = 0;
+
+    /* P-frame: read intra flag */
+    if (frame_type != VCX_FRAME_I)
+        mode->is_intra = vcx_cabac_decode_bin(cabac,
+                              &ctx_states[VCX_CTX_INTRA_FLAG]);
+
+    if (mode->is_intra) {
+        mode->intra_mode = cabac_read_fixed(cabac, 7);
+    } else {
+        mode->use_skip = vcx_cabac_decode_bin(cabac,
+                              &ctx_states[VCX_CTX_SKIP_FLAG]);
+        if (!mode->use_skip) {
+            mode->is_ciip = vcx_cabac_decode_bypass(cabac);
+            mode->mv.x = (int16_t)cabac_read_signed(cabac, 7);
+            mode->mv.y = (int16_t)cabac_read_signed(cabac, 7);
+        }
+    }
+}
+
+/* ---- Prediction generation ---- */
+
+static void generate_prediction(const dec_block_mode *mode,
+                                  uint8_t *pred, int bw, int bh,
+                                  int tx_size,
+                                  const uint8_t *above,
+                                  const uint8_t *left_buf,
+                                  const vcx_frame *ref_frame,
+                                  int fw, int fh)
+{
+    if (mode->is_intra) {
+        if (mode->intra_mode == VCX_INTRA_NEURAL &&
+            (tx_size == 4 || tx_size == 8)) {
+            /* NN intra prediction */
+            vcx_nn_intra_model nn_model;
+            vcx_nn_intra_init(&nn_model);
+            vcx_nn_intra_predict(above, left_buf, pred, bw,
+                                 tx_size, &nn_model);
+        } else {
+            vcx_intra_predict(above, left_buf, pred, bw,
+                              tx_size, mode->intra_mode);
+        }
+    } else if (mode->is_ciip && ref_frame && ref_frame->planes[0]) {
+        vcx_ciip_predict(ref_frame->planes[0], ref_frame->stride[0],
+                         above, left_buf, pred, bw, bw, bh,
+                         mode->mv, ref_frame->width, ref_frame->height);
+    } else if (ref_frame && ref_frame->planes[0]) {
+        vcx_inter_compensate(ref_frame->planes[0], ref_frame->stride[0],
+                             pred, bw, bw, bh, mode->mv,
+                             ref_frame->width, ref_frame->height);
     }
 }
 
 /* ---- Leaf block decoding ---- */
 
-/**
- * Decode a single leaf block from CABAC data.
- *
- * Mirrors encode_leaf_block in encoder.c:
- * 1. Generate prediction (intra DC for I-frames, inter for P-frames)
- * 2. CABAC decode quantized coefficients
- * 3. Dequantize
- * 4. Inverse transform
- * 5. Reconstruct: prediction + residual
- */
 static void decode_leaf_block(vcx_partition_node *leaf,
                                uint8_t *recon_frame, int recon_stride,
                                const vcx_frame *ref_frame,
                                int frame_type,
                                int qp, int fw, int fh,
                                vcx_cabac_ctx *cabac,
-                               uint8_t *ctx_states)
+                               uint8_t *ctx_states,
+                               int perceptual_qp_en)
 {
-    int w = leaf->width;
-    int h = leaf->height;
-    int x = leaf->x;
-    int y = leaf->y;
-    int bw, bh, tx_size;
-    int i, j;
-
-    /* Clamp to frame boundaries */
-    bw = (x + w > fw) ? fw - x : w;
-    bh = (y + h > fh) ? fh - y : h;
+    int x = leaf->x, y = leaf->y;
+    int bw = (x + leaf->width  > fw) ? fw - x : leaf->width;
+    int bh = (y + leaf->height > fh) ? fh - y : leaf->height;
     if (bw <= 0 || bh <= 0) return;
 
-    /* Compute transform size (must match encoder) */
-    tx_size = bw < bh ? bw : bh;
+    /* Transform size (must match encoder) */
+    int tx_size = bw < bh ? bw : bh;
     if (tx_size > VCX_MAX_TU_SIZE) tx_size = VCX_MAX_TU_SIZE;
-    if (tx_size >= 32) tx_size = 32;
+    if (tx_size >= 32)      tx_size = 32;
     else if (tx_size >= 16) tx_size = 16;
-    else if (tx_size >= 8) tx_size = 8;
-    else tx_size = 4;
+    else if (tx_size >= 8)  tx_size = 8;
+    else                    tx_size = 4;
 
-    /* Working buffers */
     uint8_t pred[64 * 64];
     int16_t inv_residual[64 * 64];
     uint8_t recon_blk[64 * 64];
-
     memset(pred, 128, sizeof(pred));
     memset(inv_residual, 0, sizeof(inv_residual));
 
-    /* Prediction */
-    if (frame_type != VCX_FRAME_I && ref_frame && ref_frame->planes[0]) {
-        /* Inter prediction: decoder uses zero MV as default.
-         * The current encoder bitstream does not signal MVs explicitly;
-         * zero MV provides a reasonable baseline. */
-        vcx_mv mv;
-        mv.x = 0;
-        mv.y = 0;
-        vcx_inter_compensate(ref_frame->planes[0], ref_frame->stride[0],
-                             pred, bw, bw, bh, mv,
-                             ref_frame->width, ref_frame->height);
-    } else {
-        /* Intra prediction: DC mode using reconstructed neighbors */
-        uint8_t above[128 + 1];
-        uint8_t left_buf[128 + 1];
-
-        memset(above, 128, sizeof(above));
-        memset(left_buf, 128, sizeof(left_buf));
-
-        /* Gather above reference samples from reconstruction */
-        if (y > 0) {
-            int avail = (x + bw * 2 > fw) ? fw - x : bw * 2;
-            if (avail > 0)
-                memcpy(above, recon_frame + (y - 1) * recon_stride + x,
-                       (size_t)(avail > (int)sizeof(above)
-                                ? (int)sizeof(above) : avail));
-        }
-
-        /* Gather left reference samples from reconstruction */
-        if (x > 0) {
-            int avail = (y + bh * 2 > fh) ? fh - y : bh * 2;
-            for (i = 0; i < avail && i < (int)sizeof(left_buf); i++)
-                left_buf[i] = recon_frame[(y + i) * recon_stride + x - 1];
-        }
-
-        vcx_intra_predict(above, left_buf, pred, bw, tx_size, VCX_INTRA_DC);
+    /* Build intra reference samples from reconstruction */
+    uint8_t above[128 + 1], left_buf[128 + 1];
+    memset(above, 128, sizeof(above));
+    memset(left_buf, 128, sizeof(left_buf));
+    if (y > 0) {
+        int avail = (x + bw * 2 > fw) ? fw - x : bw * 2;
+        if (avail > 0)
+            memcpy(above, recon_frame + (y - 1) * recon_stride + x,
+                   (size_t)(avail > (int)sizeof(above)
+                            ? (int)sizeof(above) : avail));
+    }
+    if (x > 0) {
+        int avail = (y + bh * 2 > fh) ? fh - y : bh * 2;
+        for (int i = 0; i < avail && i < (int)sizeof(left_buf); i++)
+            left_buf[i] = recon_frame[(y + i) * recon_stride + x - 1];
     }
 
-    /* CABAC decode coefficients and inverse transform for each sub-block */
-    {
-        int ty, tx_off;
-        int16_t tb_qc[32 * 32];
-        int16_t tb_dq[32 * 32];
-        int16_t tb_inv[32 * 32];
+    /* ---- Parse mode from bitstream ---- */
+    dec_block_mode mode;
+    parse_block_mode(cabac, ctx_states, frame_type, &mode);
 
-        for (ty = 0; ty < bh; ty += tx_size) {
-            for (tx_off = 0; tx_off < bw; tx_off += tx_size) {
+    /* Parse perceptual delta QP */
+    int adjusted_qp = qp;
+    if (perceptual_qp_en) {
+        int delta = cabac_read_signed(cabac, 4);
+        adjusted_qp = qp + delta;
+        if (adjusted_qp < 0) adjusted_qp = 0;
+        if (adjusted_qp > 51) adjusted_qp = 51;
+    }
+
+    /* ---- Generate prediction ---- */
+    generate_prediction(&mode, pred, bw, bh, tx_size,
+                        above, left_buf, ref_frame, fw, fh);
+
+    if (mode.use_skip) {
+        /* Skip: prediction only */
+        for (int j = 0; j < bh; j++)
+            memcpy(recon_blk + j * bw, pred + j * bw, (size_t)bw);
+    } else {
+        /* Decode residual: coefficients + dequant + inverse transform */
+        int16_t tb_qc[32 * 32], tb_dq[32 * 32], tb_inv[32 * 32];
+
+        for (int ty = 0; ty < bh; ty += tx_size) {
+            for (int tx_off = 0; tx_off < bw; tx_off += tx_size) {
                 int sh = (ty + tx_size > bh) ? bh - ty : tx_size;
                 int sw = (tx_off + tx_size > bw) ? bw - tx_off : tx_size;
 
                 if (sw == tx_size && sh == tx_size) {
-                    memset(tb_qc, 0, (size_t)(tx_size * tx_size) * sizeof(int16_t));
+                    memset(tb_qc, 0,
+                           (size_t)(tx_size * tx_size) * sizeof(int16_t));
 
-                    /* CABAC decode: mirror the encoder's coefficient coding.
-                     * For each coefficient position:
-                     *   1. Read sig_flag (is level != 0?)
-                     *   2. If significant: read unary abs_level bins + sign bypass
-                     */
-                    for (j = 0; j < tx_size; j++) {
-                        for (i = 0; i < tx_size; i++) {
-                            int sig = vcx_cabac_decode_bin(cabac,
-                                          &ctx_states[VCX_CTX_SIG_FLAG]);
-                            if (sig) {
-                                /* Decode absolute level (unary, max 4) */
-                                int abs_level = 1;
-                                int k;
-                                for (k = 0; k < 4; k++) {
-                                    int more = vcx_cabac_decode_bin(cabac,
-                                                   &ctx_states[VCX_CTX_ABS_LEVEL]);
-                                    if (more)
-                                        abs_level++;
-                                    else
-                                        break;
-                                }
+                    /* CABAC decode coefficients */
+                    decode_coefficients(cabac, ctx_states, tb_qc, tx_size);
 
-                                /* Decode sign via bypass */
-                                int sign_bit = vcx_cabac_decode_bypass(cabac);
-                                tb_qc[j * tx_size + i] = (int16_t)(
-                                    sign_bit ? -abs_level : abs_level);
-                            }
+                    /* Dependent dequantization (state machine) */
+                    depquant_dequantize(tb_qc, tb_dq,
+                                        tx_size, tx_size, adjusted_qp, 8);
+
+                    /* LFNST inverse (intra 4x4/8x8 blocks) */
+                    int use_lfnst = mode.is_intra &&
+                                    (tx_size == 4 || tx_size == 8);
+                    if (use_lfnst) {
+                        int set_idx = vcx_lfnst_set_from_mode(
+                            mode.intra_mode);
+                        int16_t tb_lfnst_inv[64];
+                        if (tx_size == 4) {
+                            vcx_lfnst_inv_4x4(tb_dq, tb_lfnst_inv,
+                                              set_idx, 0);
+                            memcpy(tb_dq, tb_lfnst_inv,
+                                   16 * sizeof(int16_t));
+                        } else {
+                            vcx_lfnst_inv_8x8(tb_dq, tb_lfnst_inv,
+                                              set_idx, 0);
+                            memcpy(tb_dq, tb_lfnst_inv,
+                                   64 * sizeof(int16_t));
                         }
                     }
 
-                    /* Dequantize */
-                    dequantize_block(tb_qc, tb_dq, tx_size, tx_size, qp, 8);
-
-                    /* Inverse transform */
+                    /* Inverse DCT-2 */
                     vcx_transform_inv(tb_dq, tb_inv, tx_size,
                                       tx_size, tx_size, VCX_TX_DCT2);
 
-                    /* Scatter to inv_residual buffer */
-                    for (j = 0; j < tx_size; j++)
+                    for (int j = 0; j < tx_size; j++)
                         memcpy(inv_residual + (ty + j) * bw + tx_off,
                                tb_inv + j * tx_size,
                                (size_t)(tx_size * sizeof(int16_t)));
                 } else {
-                    /* Partial block at frame boundary: zero residual */
-                    for (j = 0; j < sh; j++)
-                        for (i = 0; i < sw; i++)
+                    for (int j = 0; j < sh; j++)
+                        for (int i = 0; i < sw; i++)
                             inv_residual[(ty + j) * bw + tx_off + i] = 0;
                 }
             }
         }
+
+        vcx_reconstruct_block(pred, bw, inv_residual, bw,
+                              recon_blk, bw, bw, bh, 8);
     }
 
-    /* Reconstruct: prediction + residual */
-    vcx_reconstruct_block(pred, bw, inv_residual, bw,
-                          recon_blk, bw, bw, bh, 8);
-
-    /* Copy reconstruction to frame buffer */
-    for (j = 0; j < bh; j++) {
+    /* Copy to frame buffer */
+    for (int j = 0; j < bh; j++)
         memcpy(recon_frame + (y + j) * recon_stride + x,
                recon_blk + j * bw, (size_t)bw);
-    }
 }
 
-/**
- * Recursively walk the partition tree and decode each leaf.
- * Mirrors encode_partition_tree in encoder.c.
- */
+/* ---- Partition tree traversal ---- */
+
 static void decode_partition_tree(vcx_partition_node *node,
                                    uint8_t *recon_frame, int recon_stride,
                                    const vcx_frame *ref_frame,
                                    int frame_type,
                                    int qp, int fw, int fh,
                                    vcx_cabac_ctx *cabac,
-                                   uint8_t *ctx_states)
+                                   uint8_t *ctx_states,
+                                   int perceptual_qp_en)
 {
     if (node->split == VCX_SPLIT_NONE) {
         decode_leaf_block(node, recon_frame, recon_stride,
                           ref_frame, frame_type,
-                          qp, fw, fh, cabac, ctx_states);
+                          qp, fw, fh, cabac, ctx_states,
+                          perceptual_qp_en);
         return;
     }
 
@@ -325,7 +455,8 @@ static void decode_partition_tree(vcx_partition_node *node,
             decode_partition_tree(node->children[i],
                                  recon_frame, recon_stride,
                                  ref_frame, frame_type,
-                                 qp, fw, fh, cabac, ctx_states);
+                                 qp, fw, fh, cabac, ctx_states,
+                                 perceptual_qp_en);
         }
     }
 }
@@ -335,30 +466,24 @@ static void decode_partition_tree(vcx_partition_node *node,
 vcx_decoder *vcx_decoder_open(void)
 {
     vcx_decoder *dec = vcx_calloc(1, sizeof(*dec));
-    if (!dec)
-        return NULL;
-
+    if (!dec) return NULL;
     dec->num_ref_frames = 0;
     return dec;
 }
 
 void vcx_decoder_close(vcx_decoder *decoder)
 {
-    if (!decoder)
-        return;
-
+    if (!decoder) return;
     for (int i = 0; i < decoder->num_ref_frames; i++)
         vcx_frame_free(decoder->ref_frames[i]);
-
     vcx_free(decoder);
 }
 
 vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
-                             size_t size, vcx_frame *out)
+                              size_t size, vcx_frame *out)
 {
     if (!decoder || !data || !out || size == 0)
         return VCX_ERR_INVALID_PARAM;
-
     if (size < 4)
         return VCX_ERR_BITSTREAM;
 
@@ -371,7 +496,7 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
     memset(&sps, 0, sizeof(sps));
     memset(&pps, 0, sizeof(pps));
 
-    /* Use decoder's previously parsed SPS as fallback for P-frames */
+    /* Fallback from previous I-frame */
     if (decoder->width > 0 && decoder->height > 0) {
         sps.width        = decoder->width;
         sps.height       = decoder->height;
@@ -383,85 +508,58 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
         sps.fps_den      = 1;
         sps.valid        = 1;
         pps.init_qp      = 23;
-        pps.deblock_enabled = 1;
-        pps.sao_enabled  = 1;
-        pps.alf_enabled  = 0;
-        pps.valid        = 1;
+        pps.deblock_enabled      = 1;
+        pps.sao_enabled          = 1;
+        pps.alf_enabled          = 0;
+        pps.nn_filter_enabled    = decoder->nn_filter_enabled;
+        pps.perceptual_qp_enabled = decoder->perceptual_qp_enabled;
+        pps.valid                = 1;
     }
 
-    /*
-     * Parse NAL units sequentially using the vcx_bs reader.
-     *
-     * The encoder writes everything through a single vcx_bs instance,
-     * so NAL start codes are bit-packed contiguously (not byte-aligned).
-     * We read the bitstream sequentially, looking for start code patterns
-     * using vcx_bs_read_bits (24 bits at a time to find 0x000001).
-     *
-     * The encoder writes:
-     *   [SPS NAL] [PPS NAL] [Slice NAL header] [CABAC data]
-     *
-     * The CABAC data starts at the byte boundary AFTER the slice header
-     * in the encoder's output buffer (vcx_bs_bytes_written).
-     */
+    /* Parse NAL units sequentially */
     vcx_bs bs;
     vcx_bs_init_read(&bs, data, size);
 
-    /* Parse NALs until we find a slice NAL */
     while (bs.byte_pos < size && !found_slice) {
-        /* Read start code (0x000001 = 24 bits) */
         uint32_t start_code = vcx_bs_read_bits(&bs, 24);
-        if (start_code != 0x000001) {
-            /* No more NALs or corrupted bitstream */
+        if (start_code != 0x000001)
             break;
-        }
 
-        /* Read NAL header: 6 bits type + 2 bits reserved */
         vcx_nal_type nal_type = (vcx_nal_type)vcx_bs_read_bits(&bs, 6);
-        vcx_bs_read_bits(&bs, 2); /* reserved */
+        vcx_bs_read_bits(&bs, 2);
 
         switch (nal_type) {
         case VCX_NAL_SPS:
             parse_sps(&bs, &sps);
             break;
-
         case VCX_NAL_PPS:
             parse_pps(&bs, &pps);
             break;
-
         case VCX_NAL_IDR:
         case VCX_NAL_TRAIL: {
-            /* Slice header: slice_type(ue), slice_qp(ue), poc(ue) */
             slice_nal_type = nal_type;
-
-            uint32_t st_val = vcx_bs_read_ue(&bs);
-            uint32_t qp_val = vcx_bs_read_ue(&bs);
-            uint32_t poc_val = vcx_bs_read_ue(&bs);
-            (void)st_val;
-            (void)poc_val;
-
-            slice_qp = (int)qp_val;
+            vcx_bs_read_ue(&bs); /* slice_type */
+            slice_qp = (int)vcx_bs_read_ue(&bs);
+            vcx_bs_read_ue(&bs); /* poc */
             found_slice = 1;
             break;
         }
-
         default:
-            /* Unknown NAL type - skip (but we don't know the size,
-             * so bail out) */
             break;
         }
     }
 
-    /* Validate we have enough info to decode */
     if (!sps.valid || !pps.valid || !found_slice)
         return VCX_ERR_BITSTREAM;
-
     if (sps.width <= 0 || sps.height <= 0)
         return VCX_ERR_BITSTREAM;
 
-    /* Store SPS info in decoder state for future P-frame decoding */
+    /* Store SPS/PPS info for future P-frames */
     decoder->width  = sps.width;
     decoder->height = sps.height;
     decoder->format = VCX_PIX_FMT_YUV420P;
+    decoder->nn_filter_enabled    = pps.nn_filter_enabled;
+    decoder->perceptual_qp_enabled = pps.perceptual_qp_enabled;
 
     int fw = sps.width;
     int fh = sps.height;
@@ -470,51 +568,29 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
     int frame_type = (slice_nal_type == VCX_NAL_IDR) ? VCX_FRAME_I
                                                       : VCX_FRAME_P;
 
-    /*
-     * Locate the CABAC data.
-     *
-     * The encoder computes: cabac_start = vcx_bs_bytes_written(&bs)
-     * which is: byte_pos + (bit_pos < 7 ? 1 : 0)
-     *
-     * After reading the slice header, the decoder's bs reader is at the
-     * same bit position as the encoder's bs writer was when it called
-     * vcx_bs_bytes_written. The CABAC encoder is initialized at:
-     *   cabac_buf = out_buf + cabac_start
-     * where cabac_start = byte_pos + (bit_pos < 7 ? 1 : 0)
-     *
-     * We replicate this formula on the reader side.
-     */
+    /* Locate CABAC data (same formula as encoder) */
     size_t cabac_start = bs.byte_pos + (bs.bit_pos < 7 ? 1 : 0);
-
     if (cabac_start >= size)
         return VCX_ERR_BITSTREAM;
 
-    const uint8_t *cabac_data = data + cabac_start;
-    size_t cabac_size = size - cabac_start;
-
     vcx_cabac_ctx cabac;
-    vcx_cabac_decode_init(&cabac, cabac_data, cabac_size);
+    vcx_cabac_decode_init(&cabac, data + cabac_start, size - cabac_start);
 
     uint8_t ctx_states[VCX_NUM_CTX_STATES];
-    memset(ctx_states, 64, sizeof(ctx_states)); /* p=0.5 */
+    memset(ctx_states, 64, sizeof(ctx_states));
 
-    /* ---- Allocate reconstruction buffer ---- */
+    /* Reconstruction buffer */
     uint8_t *recon_y = vcx_calloc((size_t)fw * (size_t)fh, 1);
-    if (!recon_y)
-        return VCX_ERR_ALLOC;
+    if (!recon_y) return VCX_ERR_ALLOC;
 
-    /* Get reference frame for inter prediction */
+    /* Reference frame */
     const vcx_frame *ref_frame = NULL;
-    if (frame_type != VCX_FRAME_I && decoder->num_ref_frames > 0) {
+    if (frame_type != VCX_FRAME_I && decoder->num_ref_frames > 0)
         ref_frame = decoder->ref_frames[0];
-    }
-
-    /* If P-frame but no reference available, fall back to I-frame decode */
-    if (frame_type != VCX_FRAME_I && !ref_frame) {
+    if (frame_type != VCX_FRAME_I && !ref_frame)
         frame_type = VCX_FRAME_I;
-    }
 
-    /* ---- Decode CTU by CTU ---- */
+    /* ---- Decode CTUs ---- */
     int ctu_rows = (fh + ctu_size - 1) / ctu_size;
     int ctu_cols = (fw + ctu_size - 1) / ctu_size;
 
@@ -523,19 +599,11 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
             int cx = ctu_x * ctu_size;
             int cy = ctu_y * ctu_size;
 
-            /*
-             * Re-derive partition tree.
-             *
-             * The encoder uses vcx_partition_ctu on the SOURCE pixels.
-             * The decoder uses the reconstruction buffer (initially zeros
-             * for I-frames -> variance = 0 -> no split). This matches the
-             * encoder on uniform/low-variance content. For P-frames, the
-             * reference frame approximates the source.
-             */
             vcx_partition_node *root = vcx_partition_alloc(
                 cx, cy, ctu_size, ctu_size, 0);
             if (!root) continue;
 
+            /* Re-derive partition (using ref for P, recon for I) */
             if (frame_type != VCX_FRAME_I && ref_frame &&
                 ref_frame->planes[0]) {
                 vcx_partition_ctu(root, ref_frame->planes[0],
@@ -544,47 +612,50 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
                 vcx_partition_ctu(root, recon_y, fw, fw, fh);
             }
 
-            /* Decode all leaf blocks */
             decode_partition_tree(root, recon_y, fw,
                                  ref_frame, frame_type,
                                  qp, fw, fh,
-                                 &cabac, ctx_states);
+                                 &cabac, ctx_states,
+                                 pps.perceptual_qp_enabled);
 
             vcx_partition_free(root);
         }
 
-        /* ---- In-loop deblocking at CTU row boundaries ---- */
+        /* Deblocking */
         if (pps.deblock_enabled) {
             int beta = dec_derive_beta(qp);
             int tc = dec_derive_tc(qp);
             if (beta > 0 && tc > 0) {
                 int row_y = ctu_y * ctu_size;
-
-                /* Horizontal edges at CTU row boundary */
                 if (row_y > 0) {
-                    int x;
-                    for (x = 0; x < fw - 3; x += 4) {
+                    for (int x = 0; x < fw - 3; x += 4)
                         vcx_deblock_edge_h(recon_y + row_y * fw + x,
                                            fw, beta, tc);
-                    }
                 }
-
-                /* Vertical edges at CTU column boundaries */
-                int ci;
-                for (ci = 1; ci < ctu_cols; ci++) {
+                for (int ci = 1; ci < ctu_cols; ci++) {
                     int col_x = ci * ctu_size;
                     if (col_x < fw && col_x >= 3) {
                         int y_start = row_y;
                         int y_end = row_y + ctu_size;
                         if (y_end > fh) y_end = fh;
-                        int vy;
-                        for (vy = y_start; vy < y_end - 3; vy += 4) {
+                        for (int vy = y_start; vy < y_end - 3; vy += 4)
                             vcx_deblock_edge_v(recon_y + vy * fw + col_x,
                                                fw, beta, tc);
-                        }
                     }
                 }
             }
+        }
+    }
+
+    /* NN in-loop filter (must match encoder for reference matching) */
+    if (pps.nn_filter_enabled) {
+        vcx_nn_filter_model nn_filt;
+        vcx_nn_filter_init(&nn_filt);
+        uint8_t *nn_out = vcx_malloc(fw * fh);
+        if (nn_out) {
+            vcx_nn_filter_apply(recon_y, nn_out, fw, fw, fh, &nn_filt);
+            memcpy(recon_y, nn_out, (size_t)(fw * fh));
+            vcx_free(nn_out);
         }
     }
 
@@ -600,34 +671,29 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
     out->format    = VCX_PIX_FMT_YUV420P;
 
     {
-        int j;
         int copy_w = fw;
         if (copy_w > out->stride[0])
             copy_w = out->stride[0];
-
-        for (j = 0; j < fh; j++) {
+        for (int j = 0; j < fh; j++)
             memcpy(out->planes[0] + j * out->stride[0],
                    recon_y + j * fw, (size_t)copy_w);
-        }
     }
 
-    /* Fill chroma planes with neutral value (encoder is luma-only) */
+    /* Fill chroma with neutral (luma-only encoder) */
     if (out->planes[1]) {
         int ch = fh / 2;
-        int j;
-        for (j = 0; j < ch; j++)
+        for (int j = 0; j < ch; j++)
             memset(out->planes[1] + j * out->stride[1], 128,
                    (size_t)(fw / 2));
     }
     if (out->planes[2]) {
         int ch = fh / 2;
-        int j;
-        for (j = 0; j < ch; j++)
+        for (int j = 0; j < ch; j++)
             memset(out->planes[2] + j * out->stride[2], 128,
                    (size_t)(fw / 2));
     }
 
-    /* ---- Store reconstruction as reference for future P-frames ---- */
+    /* ---- Store as reference ---- */
     if (decoder->num_ref_frames >= VCX_MAX_REF_FRAMES) {
         vcx_frame_free(decoder->ref_frames[VCX_MAX_REF_FRAMES - 1]);
         for (int i = VCX_MAX_REF_FRAMES - 1; i > 0; i--)
@@ -641,8 +707,7 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
 
     vcx_frame *recon_frame = vcx_frame_alloc(fw, fh, VCX_PIX_FMT_YUV420P);
     if (recon_frame) {
-        int j;
-        for (j = 0; j < fh; j++)
+        for (int j = 0; j < fh; j++)
             memcpy(recon_frame->planes[0] + j * recon_frame->stride[0],
                    recon_y + j * fw, (size_t)fw);
         decoder->ref_frames[0] = recon_frame;

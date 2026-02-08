@@ -157,6 +157,8 @@ struct vcx_decoder {
     vcx_frame         *ref_frames[VCX_MAX_REF_FRAMES];
     int                num_ref_frames;
     vcx_cabac_ctx      cabac;
+    int                nn_filter_enabled;
+    int                perceptual_qp_enabled;
 };
 
 /* ---- Transform function declarations ---- */

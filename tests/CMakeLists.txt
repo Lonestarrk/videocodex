@@ -134,6 +134,10 @@ add_executable(test_diffusion test_diffusion.c)
 target_link_libraries(test_diffusion PRIVATE videocodex)
 add_test(NAME test_diffusion COMMAND test_diffusion)
 
+add_executable(test_pipeline_features test_pipeline_features.c)
+target_link_libraries(test_pipeline_features PRIVATE videocodex)
+add_test(NAME test_pipeline_features COMMAND test_pipeline_features)
+
 add_executable(test_benchmark test_benchmark.c)
 target_link_libraries(test_benchmark PRIVATE videocodex)
 add_test(NAME test_benchmark COMMAND test_benchmark)

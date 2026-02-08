@@ -282,15 +282,45 @@ static void test_idr_frame_decode(void)
     CHECK(pkt.keyframe == 1, "first frame should be keyframe");
     CHECK(pkt.type == VCX_FRAME_I, "first frame should be I-type");
 
-    /* Find the IDR NAL in the bitstream */
+    /* Find the IDR NAL in the bitstream using bit-level parse
+     * (NAL start codes may not be byte-aligned after variable-length fields) */
     int found_idr = 0;
-    for (size_t i = 0; i + 2 < pkt.size; i++) {
-        if (pkt.data[i] == 0 && pkt.data[i + 1] == 0 && pkt.data[i + 2] == 1) {
-            uint8_t nal_byte = pkt.data[i + 3];
-            int nal_type = (nal_byte >> 2) & 0x3F;
+    {
+        vcx_bs scan;
+        vcx_bs_init_read(&scan, pkt.data, pkt.size);
+        while (scan.byte_pos + 3 < pkt.size) {
+            uint32_t sc = vcx_bs_read_bits(&scan, 24);
+            if (sc != 0x000001) break;
+            int nal_type = (int)vcx_bs_read_bits(&scan, 6);
+            vcx_bs_read_bits(&scan, 2); /* reserved */
             if (nal_type == VCX_NAL_IDR) {
                 found_idr = 1;
                 break;
+            }
+            /* Skip NAL content: for SPS/PPS we need to skip their fields.
+             * Since we only need to find IDR, scan through known NAL types. */
+            if (nal_type == VCX_NAL_SPS) {
+                vcx_bs_read_ue(&scan); /* sps_id */
+                vcx_bs_read_ue(&scan); /* width */
+                vcx_bs_read_ue(&scan); /* height */
+                vcx_bs_read_bits(&scan, 4); /* bit_depth */
+                vcx_bs_read_bits(&scan, 4); /* luma_bit_depth */
+                vcx_bs_read_ue(&scan); /* max_ctu */
+                vcx_bs_read_ue(&scan); /* min_cu */
+                vcx_bs_read_ue(&scan); /* max_tu */
+                vcx_bs_read_ue(&scan); /* fps_num */
+                vcx_bs_read_ue(&scan); /* fps_den */
+            } else if (nal_type == VCX_NAL_PPS) {
+                vcx_bs_read_ue(&scan); /* pps_id */
+                vcx_bs_read_ue(&scan); /* sps_id */
+                vcx_bs_read_se(&scan); /* init_qp_minus26 */
+                vcx_bs_read_bits(&scan, 1); /* deblock */
+                vcx_bs_read_bits(&scan, 1); /* sao */
+                vcx_bs_read_bits(&scan, 1); /* alf */
+                vcx_bs_read_bits(&scan, 1); /* nn_filter */
+                vcx_bs_read_bits(&scan, 1); /* perceptual_qp */
+            } else {
+                break; /* Unknown NAL, stop */
             }
         }
     }
