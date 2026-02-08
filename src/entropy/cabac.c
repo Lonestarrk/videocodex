@@ -130,22 +130,27 @@ void vcx_cabac_encode_bypass(vcx_cabac_ctx *ctx, int bin)
     /*
      * Bypass coding: equiprobable bin (50/50).
      *
-     * Temporarily halve range to force one renormalization step.
-     * The renorm will double range back to its original value and
-     * output exactly one bit (plus any outstanding E3 bits).
-     *
-     * Before renorm: range' = range/2, which is [128..255] (< 256).
-     * enc_low is updated: if bin=1, add range' to enc_low.
-     * Then renorm doubles both low and range, outputting a bit.
-     * After renorm: range = 2*range' = original range.
+     * HEVC-style: double enc_low and add range if bin=1.
+     * This preserves range exactly (no truncation of odd values).
+     * Output one bit via E1/E2/E3 in the doubled space.
      */
-    uint32_t half_range = ctx->range >> 1;
-
+    enc_low <<= 1;
     if (bin)
-        enc_low += half_range;
+        enc_low += ctx->range;
 
-    ctx->range = half_range;   /* forces one renorm iteration */
-    enc_renorm(ctx);           /* doubles range back, outputs one bit */
+    if (enc_low >= 2 * ARI_HALF) {
+        /* Upper half of doubled space */
+        enc_bit_plus_follow(ctx, 1);
+        enc_low -= 2 * ARI_HALF;
+    } else if (enc_low < ARI_HALF) {
+        /* Lower half */
+        enc_bit_plus_follow(ctx, 0);
+    } else {
+        /* Straddle */
+        enc_bits_outstanding++;
+        enc_low -= ARI_HALF;
+    }
+    /* range unchanged */
 }
 
 void vcx_cabac_finish(vcx_cabac_ctx *ctx)

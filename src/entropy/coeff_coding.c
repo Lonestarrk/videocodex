@@ -176,7 +176,7 @@ static void encode_golomb_rice(vcx_cabac_ctx *cabac, int val)
 
     /* Cap the unary prefix to prevent runaway on very large values */
     int max_prefix = 15;
-    if (prefix > max_prefix) {
+    if (prefix >= max_prefix) {
         /* Encode escape: max_prefix ones (no trailing 0 - the decoder
          * exits after reading max_prefix ones without consuming a 0).
          * Then Exp-Golomb of remainder.
@@ -418,6 +418,7 @@ void vcx_coeff_encode(vcx_cabac_ctx *cabac, const int16_t *coeff,
         if (abs_levels[s] != 0)
             coded_cgs[s / 16] = 1;
     }
+    if (num_cgs > 1) coded_cgs[0] = 1;  /* CG0 is always implied coded */
 
     /* -- Encode CGs in reverse scan order (from last_cg down to 0) -- */
     for (c = last_cg; c >= 0; c--) {
@@ -448,10 +449,10 @@ void vcx_coeff_encode(vcx_cabac_ctx *cabac, const int16_t *coeff,
                 continue;
             }
             int ctx_id = sig_ctx_idx(s, c, num_cgs);
-            vcx_cabac_encode_bin(cabac, abs_levels[base + s] != 0 ? 1 : 0,
+            int sig_val = abs_levels[base + s] != 0 ? 1 : 0;
+            vcx_cabac_encode_bin(cabac, sig_val,
                                   &ctx_states[CTX_SIG_COEFF + ctx_id]);
         }
-
         /* --- abs_level_gtx_flag[0] (greater-than-1) --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels[base + s] == 0)
@@ -460,7 +461,6 @@ void vcx_coeff_encode(vcx_cabac_ctx *cabac, const int16_t *coeff,
             int ctx_id = level_ctx_idx(s);
             vcx_cabac_encode_bin(cabac, gt1, &ctx_states[CTX_GT1 + ctx_id]);
         }
-
         /* --- par_level_flag --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels[base + s] <= 1)
@@ -469,7 +469,6 @@ void vcx_coeff_encode(vcx_cabac_ctx *cabac, const int16_t *coeff,
             int ctx_id = level_ctx_idx(s);
             vcx_cabac_encode_bin(cabac, par, &ctx_states[CTX_PAR + ctx_id]);
         }
-
         /* --- abs_level_gtx_flag[1] (greater-than-3) --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels[base + s] <= 1)
@@ -478,7 +477,6 @@ void vcx_coeff_encode(vcx_cabac_ctx *cabac, const int16_t *coeff,
             int ctx_id = level_ctx_idx(s);
             vcx_cabac_encode_bin(cabac, gt3, &ctx_states[CTX_GT3 + ctx_id]);
         }
-
         /* --- abs_remainder (Golomb-Rice coded, bypass bins) --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels[base + s] <= 3)
@@ -486,7 +484,6 @@ void vcx_coeff_encode(vcx_cabac_ctx *cabac, const int16_t *coeff,
             int remainder = abs_levels[base + s] - 4;
             encode_golomb_rice(cabac, remainder);
         }
-
         /* --- sign bits (bypass coded) --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels[base + s] == 0)
@@ -626,7 +623,6 @@ void vcx_coeff_decode(vcx_cabac_ctx *cabac, int16_t *coeff,
             if (sig)
                 abs_levels_cg[s] = 1;  /* At least 1 */
         }
-
         /* --- abs_level_gtx_flag[0] (greater-than-1) --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels_cg[s] == 0)
@@ -636,7 +632,6 @@ void vcx_coeff_decode(vcx_cabac_ctx *cabac, int16_t *coeff,
             if (gt1)
                 abs_levels_cg[s] = 2;  /* At least 2 */
         }
-
         /* --- par_level_flag --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels_cg[s] <= 1)
@@ -645,7 +640,6 @@ void vcx_coeff_decode(vcx_cabac_ctx *cabac, int16_t *coeff,
             int par = vcx_cabac_decode_bin(cabac, &ctx_states[CTX_PAR + ctx_id]);
             abs_levels_cg[s] = 2 + par;  /* 2 or 3 */
         }
-
         /* --- abs_level_gtx_flag[1] (greater-than-3) --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels_cg[s] <= 1)
@@ -655,7 +649,6 @@ void vcx_coeff_decode(vcx_cabac_ctx *cabac, int16_t *coeff,
             if (gt3)
                 abs_levels_cg[s] |= 0x100;  /* mark for remainder decoding */
         }
-
         /* --- abs_remainder --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (!(abs_levels_cg[s] & 0x100))
@@ -665,7 +658,6 @@ void vcx_coeff_decode(vcx_cabac_ctx *cabac, int16_t *coeff,
             int remainder = decode_golomb_rice(cabac);
             abs_levels_cg[s] = 4 + remainder;
         }
-
         /* --- sign bits --- */
         for (s = last_in_cg; s >= 0; s--) {
             if (abs_levels_cg[s] == 0)

@@ -59,24 +59,43 @@ static void predict_angular(const uint8_t *above, const uint8_t *left,
 
     int angle = angle_table[mode - VCX_INTRA_ANGULAR_BASE];
     int inv_angle = (angle > 0) ? ((256 * 32 + angle / 2) / angle) : 0;
-
-    /* Simplified angular prediction — full implementation uses
-     * fractional-sample interpolation with 4-tap Gaussian filter */
-    const uint8_t *ref = (angle < 90) ? above : left;
     (void)inv_angle;
 
-    for (int y = 0; y < size; y++) {
-        int offset = ((y + 1) * angle) >> 5;
-        int frac   = ((y + 1) * angle) & 31;
+    if (angle < 90) {
+        /* Vertical-ish modes: project along above reference */
+        const uint8_t *ref = above;
+        for (int y = 0; y < size; y++) {
+            int offset = ((y + 1) * angle) >> 5;
+            int frac   = ((y + 1) * angle) & 31;
+            for (int x = 0; x < size; x++) {
+                int idx = x + offset;
+                if (idx < 0) idx = 0;
+                if (idx >= 2 * size) idx = 2 * size - 1;
+                if (frac) {
+                    dst[y * stride + x] = (uint8_t)(
+                        ((32 - frac) * ref[idx] + frac * ref[idx + 1] + 16) >> 5);
+                } else {
+                    dst[y * stride + x] = ref[idx];
+                }
+            }
+        }
+    } else {
+        /* Horizontal-ish modes: project along left reference (transposed) */
+        const uint8_t *ref = left;
+        int h_angle = 178 - angle; /* mirror angle for horizontal */
         for (int x = 0; x < size; x++) {
-            int idx = x + offset;
-            if (idx < 0) idx = 0;
-            if (idx >= 2 * size) idx = 2 * size - 1;
-            if (frac) {
-                dst[y * stride + x] = (uint8_t)(
-                    ((32 - frac) * ref[idx] + frac * ref[idx + 1] + 16) >> 5);
-            } else {
-                dst[y * stride + x] = ref[idx];
+            int offset = ((x + 1) * h_angle) >> 5;
+            int frac   = ((x + 1) * h_angle) & 31;
+            for (int y = 0; y < size; y++) {
+                int idx = y + offset;
+                if (idx < 0) idx = 0;
+                if (idx >= 2 * size) idx = 2 * size - 1;
+                if (frac) {
+                    dst[y * stride + x] = (uint8_t)(
+                        ((32 - frac) * ref[idx] + frac * ref[idx + 1] + 16) >> 5);
+                } else {
+                    dst[y * stride + x] = ref[idx];
+                }
             }
         }
     }

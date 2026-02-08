@@ -14,14 +14,18 @@
  *   - Deblocking filter
  *   - NN in-loop filter (if PPS flag set)
  *
- * Bitstream syntax per leaf block (must match encoder):
- *   [P-frame]  is_intra     (1 CABAC ctx bin)
- *   [intra]    intra_mode   (7 bypass bins, unsigned 0-96)
- *   [inter]    skip_flag    (1 CABAC ctx bin)
- *   [inter !skip] ciip_flag (1 bypass bin)
- *   [inter !skip] mv_x/mv_y (signed: 1 sign + 7 abs bypass bins each)
- *   [if pps.perceptual_qp] delta_qp (signed: 1 sign + 4 abs bypass bins)
- *   [if !skip] per-TB coefficient data
+ * Bitstream syntax per CTU node (recursive, must match encoder):
+ *   [if can_split] split_flag  (1 bypass bin)
+ *   [if split && depth<2] split_type (3 bypass bins, 0-4)
+ *   [if split] recurse into children
+ *   [if leaf]:
+ *     [P-frame]  is_intra     (1 CABAC ctx bin)
+ *     [intra]    intra_mode   (7 bypass bins, unsigned 0-96)
+ *     [inter]    skip_flag    (1 CABAC ctx bin)
+ *     [inter !skip] ciip_flag (1 bypass bin)
+ *     [inter !skip] mv_x/mv_y (signed: 1 sign + 7 abs bypass bins each)
+ *     [if pps.perceptual_qp] delta_qp (signed: 1 sign + 4 abs bypass bins)
+ *     [if !skip] per-TB VVC-style structured coefficient coding
  */
 
 #include "vcx_internal.h"
@@ -30,13 +34,9 @@
 #define DEC_CTU_SIZE 64
 
 /* CABAC context indices (must match encoder) */
-#define VCX_CTX_SIG_FLAG    0
-#define VCX_CTX_LAST_X      1
-#define VCX_CTX_LAST_Y      2
-#define VCX_CTX_ABS_LEVEL   3
-#define VCX_CTX_INTRA_FLAG  4
-#define VCX_CTX_SKIP_FLAG   5
-#define VCX_NUM_CTX_STATES  6
+#define VCX_CTX_INTRA_FLAG  (VCX_COEFF_NUM_CTX)       /* 59 */
+#define VCX_CTX_SKIP_FLAG   (VCX_COEFF_NUM_CTX + 1)   /* 60 */
+#define VCX_NUM_CTX_TOTAL   (VCX_COEFF_NUM_CTX + 2)   /* 61 */
 
 /* ---- CABAC bypass helpers ---- */
 
@@ -197,34 +197,7 @@ static void parse_pps(vcx_bs *bs, dec_pps *pps)
     pps->valid                = 1;
 }
 
-/* ---- Coefficient decoding ---- */
-
-static void decode_coefficients(vcx_cabac_ctx *cabac, uint8_t *ctx_states,
-                                 int16_t *qcoeff, int tx_size)
-{
-    for (int j = 0; j < tx_size; j++) {
-        for (int i = 0; i < tx_size; i++) {
-            int sig = vcx_cabac_decode_bin(cabac,
-                          &ctx_states[VCX_CTX_SIG_FLAG]);
-            if (sig) {
-                int abs_level = 1;
-                for (int k = 0; k < 4; k++) {
-                    int more = vcx_cabac_decode_bin(cabac,
-                                   &ctx_states[VCX_CTX_ABS_LEVEL]);
-                    if (more)
-                        abs_level++;
-                    else
-                        break;
-                }
-                int sign_bit = vcx_cabac_decode_bypass(cabac);
-                qcoeff[j * tx_size + i] = (int16_t)(
-                    sign_bit ? -abs_level : abs_level);
-            } else {
-                qcoeff[j * tx_size + i] = 0;
-            }
-        }
-    }
-}
+/* Coefficient decoding uses vcx_coeff_decode() from coeff_coding.c */
 
 /* ---- Mode parsing ---- */
 
@@ -378,16 +351,16 @@ static void decode_leaf_block(vcx_partition_node *leaf,
                     memset(tb_qc, 0,
                            (size_t)(tx_size * tx_size) * sizeof(int16_t));
 
-                    /* CABAC decode coefficients */
-                    decode_coefficients(cabac, ctx_states, tb_qc, tx_size);
+                    /* CABAC decode coefficients (VVC-style structured) */
+                    vcx_coeff_decode(cabac, tb_qc, tx_size, tx_size,
+                                     ctx_states);
 
                     /* Dependent dequantization (state machine) */
                     depquant_dequantize(tb_qc, tb_dq,
                                         tx_size, tx_size, adjusted_qp, 8);
 
-                    /* LFNST inverse (intra 4x4/8x8 blocks) */
-                    int use_lfnst = mode.is_intra &&
-                                    (tx_size == 4 || tx_size == 8);
+                    /* LFNST inverse (disabled: matrices are PRNG placeholders) */
+                    int use_lfnst = 0;
                     if (use_lfnst) {
                         int set_idx = vcx_lfnst_set_from_mode(
                             mode.intra_mode);
@@ -431,7 +404,7 @@ static void decode_leaf_block(vcx_partition_node *leaf,
                recon_blk + j * bw, (size_t)bw);
 }
 
-/* ---- Partition tree traversal ---- */
+/* ---- Partition tree: read structure from bitstream + decode leaves ---- */
 
 static void decode_partition_tree(vcx_partition_node *node,
                                    uint8_t *recon_frame, int recon_stride,
@@ -442,7 +415,19 @@ static void decode_partition_tree(vcx_partition_node *node,
                                    uint8_t *ctx_states,
                                    int perceptual_qp_en)
 {
-    if (node->split == VCX_SPLIT_NONE) {
+    int w = node->width, h = node->height;
+    int x = node->x, y = node->y;
+
+    /* Read partition structure from bitstream (must match encoder) */
+    int can_split = (w >= VCX_MIN_CU_SIZE && h >= VCX_MIN_CU_SIZE &&
+                     node->depth < VCX_PARTITION_MAX_DEPTH);
+    int is_split = 0;
+    if (can_split)
+        is_split = vcx_cabac_decode_bypass(cabac);
+
+    if (!is_split) {
+        node->split = VCX_SPLIT_NONE;
+        node->num_children = 0;
         decode_leaf_block(node, recon_frame, recon_stride,
                           ref_frame, frame_type,
                           qp, fw, fh, cabac, ctx_states,
@@ -450,7 +435,69 @@ static void decode_partition_tree(vcx_partition_node *node,
         return;
     }
 
-    for (int i = 0; i < node->num_children; i++) {
+    /* Read split type */
+    vcx_split_type split;
+    if (node->depth < 2) {
+        int type_idx = cabac_read_fixed(cabac, 3);
+        split = (vcx_split_type)(type_idx + 1);
+    } else {
+        split = VCX_SPLIT_QUAD;
+    }
+    node->split = split;
+
+    /* Compute child geometry (must match partition.c) */
+    int cp[4][4] = {{0}};
+    int nc = 0;
+
+    switch (split) {
+    case VCX_SPLIT_QUAD: {
+        int hw = w / 2, hh = h / 2;
+        cp[0][0]=x;    cp[0][1]=y;    cp[0][2]=hw; cp[0][3]=hh;
+        cp[1][0]=x+hw; cp[1][1]=y;    cp[1][2]=hw; cp[1][3]=hh;
+        cp[2][0]=x;    cp[2][1]=y+hh; cp[2][2]=hw; cp[2][3]=hh;
+        cp[3][0]=x+hw; cp[3][1]=y+hh; cp[3][2]=hw; cp[3][3]=hh;
+        nc = 4;
+        break;
+    }
+    case VCX_SPLIT_HORZ: {
+        int hh = h / 2;
+        cp[0][0]=x; cp[0][1]=y;    cp[0][2]=w; cp[0][3]=hh;
+        cp[1][0]=x; cp[1][1]=y+hh; cp[1][2]=w; cp[1][3]=hh;
+        nc = 2;
+        break;
+    }
+    case VCX_SPLIT_VERT: {
+        int hw = w / 2;
+        cp[0][0]=x;    cp[0][1]=y; cp[0][2]=hw; cp[0][3]=h;
+        cp[1][0]=x+hw; cp[1][1]=y; cp[1][2]=hw; cp[1][3]=h;
+        nc = 2;
+        break;
+    }
+    case VCX_SPLIT_HORZ_TRI: {
+        int q = h / 4, hh = h / 2;
+        cp[0][0]=x; cp[0][1]=y;        cp[0][2]=w; cp[0][3]=q;
+        cp[1][0]=x; cp[1][1]=y+q;      cp[1][2]=w; cp[1][3]=hh;
+        cp[2][0]=x; cp[2][1]=y+q+hh;   cp[2][2]=w; cp[2][3]=q;
+        nc = 3;
+        break;
+    }
+    case VCX_SPLIT_VERT_TRI: {
+        int q = w / 4, hw = w / 2;
+        cp[0][0]=x;        cp[0][1]=y; cp[0][2]=q;  cp[0][3]=h;
+        cp[1][0]=x+q;      cp[1][1]=y; cp[1][2]=hw; cp[1][3]=h;
+        cp[2][0]=x+q+hw;   cp[2][1]=y; cp[2][2]=q;  cp[2][3]=h;
+        nc = 3;
+        break;
+    }
+    default:
+        nc = 0;
+        break;
+    }
+
+    node->num_children = nc;
+    for (int i = 0; i < nc; i++) {
+        node->children[i] = vcx_partition_alloc(
+            cp[i][0], cp[i][1], cp[i][2], cp[i][3], node->depth + 1);
         if (node->children[i]) {
             decode_partition_tree(node->children[i],
                                  recon_frame, recon_stride,
@@ -576,7 +623,7 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
     vcx_cabac_ctx cabac;
     vcx_cabac_decode_init(&cabac, data + cabac_start, size - cabac_start);
 
-    uint8_t ctx_states[VCX_NUM_CTX_STATES];
+    uint8_t ctx_states[VCX_NUM_CTX_TOTAL];
     memset(ctx_states, 64, sizeof(ctx_states));
 
     /* Reconstruction buffer */
@@ -603,15 +650,7 @@ vcx_error vcx_decoder_decode(vcx_decoder *decoder, const uint8_t *data,
                 cx, cy, ctu_size, ctu_size, 0);
             if (!root) continue;
 
-            /* Re-derive partition (using ref for P, recon for I) */
-            if (frame_type != VCX_FRAME_I && ref_frame &&
-                ref_frame->planes[0]) {
-                vcx_partition_ctu(root, ref_frame->planes[0],
-                                  ref_frame->stride[0], fw, fh);
-            } else {
-                vcx_partition_ctu(root, recon_y, fw, fw, fh);
-            }
-
+            /* Partition structure is read from bitstream */
             decode_partition_tree(root, recon_y, fw,
                                  ref_frame, frame_type,
                                  qp, fw, fh,

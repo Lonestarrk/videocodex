@@ -4,15 +4,19 @@
  * Encodes frames: partition CTUs -> predict -> residual -> transform ->
  * quantize -> entropy code -> reconstruct.
  *
- * Bitstream syntax per leaf block:
- *   [P-frame]  is_intra     (1 CABAC ctx bin)
- *   [intra]    intra_mode   (7 bypass bins, unsigned 0-96)
- *   [inter]    skip_flag    (1 CABAC ctx bin)
- *   [inter !skip] ciip_flag (1 bypass bin)
- *   [inter !skip] mv_x/mv_y (signed: 1 sign + 7 abs bypass bins each)
- *   [if pps.perceptual_qp] delta_qp (signed: 1 sign + 4 abs bypass bins)
- *   [if !skip] per-TB coefficient data:
- *       sig_flag (ctx) + abs_level unary (ctx, max 4) + sign (bypass)
+ * Bitstream syntax per CTU node (recursive):
+ *   [if can_split] split_flag  (1 bypass bin)
+ *   [if split && depth<2] split_type (3 bypass bins, 0-4)
+ *   [if split] recurse into children
+ *   [if leaf]:
+ *     [P-frame]  is_intra     (1 CABAC ctx bin)
+ *     [intra]    intra_mode   (7 bypass bins, unsigned 0-96)
+ *     [inter]    skip_flag    (1 CABAC ctx bin)
+ *     [inter !skip] ciip_flag (1 bypass bin)
+ *     [inter !skip] mv_x/mv_y (signed: 1 sign + 7 abs bypass bins each)
+ *     [if pps.perceptual_qp] delta_qp (signed: 1 sign + 4 abs bypass bins)
+ *     [if !skip] per-TB VVC-style structured coefficient coding:
+ *         coded_block_flag + last_pos + CG-based sig/gt1/par/gt3/remainder/sign
  */
 
 #include "vcx_internal.h"
@@ -20,14 +24,10 @@
 
 #define VCX_MAX_FRAME_BYTES (4 * 1024 * 1024)
 
-/* CABAC context indices */
-#define VCX_CTX_SIG_FLAG    0
-#define VCX_CTX_LAST_X      1  /* reserved */
-#define VCX_CTX_LAST_Y      2  /* reserved */
-#define VCX_CTX_ABS_LEVEL   3
-#define VCX_CTX_INTRA_FLAG  4
-#define VCX_CTX_SKIP_FLAG   5
-#define VCX_NUM_CTX_STATES  6
+/* CABAC context indices: coeff coding [0..58], mode signaling [59..60] */
+#define VCX_CTX_INTRA_FLAG  (VCX_COEFF_NUM_CTX)       /* 59 */
+#define VCX_CTX_SKIP_FLAG   (VCX_COEFF_NUM_CTX + 1)   /* 60 */
+#define VCX_NUM_CTX_TOTAL   (VCX_COEFF_NUM_CTX + 2)   /* 61 */
 
 /* ---- CABAC bypass helpers ---- */
 
@@ -124,30 +124,7 @@ static void signal_block_mode(vcx_cabac_ctx *cabac, uint8_t *ctx_states,
     }
 }
 
-/* ---- Coefficient encoding ---- */
-
-static void encode_coefficients(vcx_cabac_ctx *cabac, uint8_t *ctx_states,
-                                 const int16_t *qcoeff, int tx_size)
-{
-    for (int j = 0; j < tx_size; j++) {
-        for (int i = 0; i < tx_size; i++) {
-            int16_t level = qcoeff[j * tx_size + i];
-            int abs_level = level < 0 ? -level : level;
-
-            vcx_cabac_encode_bin(cabac, abs_level > 0,
-                                 &ctx_states[VCX_CTX_SIG_FLAG]);
-            if (abs_level > 0) {
-                for (int k = 0; k < abs_level - 1 && k < 4; k++)
-                    vcx_cabac_encode_bin(cabac, 1,
-                                         &ctx_states[VCX_CTX_ABS_LEVEL]);
-                if (abs_level <= 4)
-                    vcx_cabac_encode_bin(cabac, 0,
-                                         &ctx_states[VCX_CTX_ABS_LEVEL]);
-                vcx_cabac_encode_bypass(cabac, level < 0 ? 1 : 0);
-            }
-        }
-    }
-}
+/* Coefficient encoding uses vcx_coeff_encode() from coeff_coding.c */
 
 /* ---- Leaf block encoding ---- */
 
@@ -336,9 +313,21 @@ static void encode_leaf_block(vcx_encoder *enc,
                     vcx_transform_fwd(tb_res, tb_coeff,
                                       tx_size, tx_size, tx_size, VCX_TX_DCT2);
 
-                    /* LFNST forward (intra 4x4 or 8x8 blocks) */
-                    int use_lfnst = leaf->is_intra &&
-                                    (tx_size == 4 || tx_size == 8);
+                    /* SBT for inter blocks */
+                    if (!leaf->is_intra &&
+                        vcx_sbt_allowed(tx_size, tx_size)) {
+                        int sbt_mode = vcx_sbt_choose(
+                            tb_res, tx_size, tx_size, adj_lambda);
+                        if (sbt_mode != VCX_SBT_NONE)
+                            vcx_sbt_apply(tb_res, tb_coeff,
+                                          tx_size, tx_size, sbt_mode, 0);
+                    }
+
+                    /* LFNST forward (intra 4x4 or 8x8 blocks)
+                     * Currently disabled: LFNST matrices are PRNG-generated
+                     * placeholders, not trained transforms. Random matrices
+                     * scatter rather than compact energy, destroying quality. */
+                    int use_lfnst = 0;
                     if (use_lfnst) {
                         int set_idx = vcx_lfnst_set_from_mode(
                             leaf->intra_mode);
@@ -359,8 +348,9 @@ static void encode_leaf_block(vcx_encoder *enc,
                                          tx_size, tx_size, adjusted_qp,
                                          adj_lambda, 8);
 
-                    /* Entropy code coefficients */
-                    encode_coefficients(cabac, ctx_states, tb_qc, tx_size);
+                    /* Entropy code coefficients (VVC-style structured) */
+                    vcx_coeff_encode(cabac, tb_qc, tx_size, tx_size,
+                                     ctx_states);
 
                     /* LFNST inverse (on dequantized coefficients) */
                     if (use_lfnst) {
@@ -429,6 +419,20 @@ static void encode_partition_tree(vcx_encoder *enc,
                                    uint8_t *ctx_states,
                                    int perceptual_qp_en)
 {
+    int w = node->width, h = node->height;
+
+    /* Signal partition structure in bitstream */
+    int can_split = (w >= VCX_MIN_CU_SIZE && h >= VCX_MIN_CU_SIZE &&
+                     node->depth < VCX_PARTITION_MAX_DEPTH);
+    if (can_split) {
+        vcx_cabac_encode_bypass(cabac,
+                                node->split != VCX_SPLIT_NONE ? 1 : 0);
+        if (node->split != VCX_SPLIT_NONE && node->depth < 2) {
+            /* Split type: 0=QUAD,1=HORZ,2=VERT,3=HORZ_TRI,4=VERT_TRI */
+            cabac_write_fixed(cabac, (int)node->split - 1, 3);
+        }
+    }
+
     if (node->split == VCX_SPLIT_NONE) {
         encode_leaf_block(enc, node, src, src_stride,
                           recon_frame, recon_stride,
@@ -523,7 +527,7 @@ vcx_error vcx_encoder_encode(vcx_encoder *encoder,
     int fw = encoder->params.width;
     int fh = encoder->params.height;
     int ctu_size = 64;
-    int nn_filter_en = encoder->params.perceptual_opt;
+    int nn_filter_en = encoder->params.neural_intra; /* disabled by default; untrained weights hurt quality */
     int perceptual_qp_en = encoder->params.perceptual_opt;
 
     /* Frame type */
@@ -568,7 +572,7 @@ vcx_error vcx_encoder_encode(vcx_encoder *encoder,
     vcx_cabac_ctx cabac;
     vcx_cabac_init(&cabac, cabac_buf, cabac_capacity);
 
-    uint8_t ctx_states[VCX_NUM_CTX_STATES];
+    uint8_t ctx_states[VCX_NUM_CTX_TOTAL];
     memset(ctx_states, 64, sizeof(ctx_states));
 
     /* Reconstruction buffer */

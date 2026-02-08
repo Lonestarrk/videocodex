@@ -141,3 +141,7 @@ add_test(NAME test_pipeline_features COMMAND test_pipeline_features)
 add_executable(test_benchmark test_benchmark.c)
 target_link_libraries(test_benchmark PRIVATE videocodex)
 add_test(NAME test_benchmark COMMAND test_benchmark)
+
+add_executable(test_score test_score.c)
+target_link_libraries(test_score PRIVATE videocodex)
+add_test(NAME test_score COMMAND test_score)
