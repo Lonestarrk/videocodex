@@ -1,0 +1,17 @@
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+*.pdb
+.vs/
+.vscode/
+*.swp
+*~
+compile_commands.json
+CMakeUserPresets.json
+.cache/
