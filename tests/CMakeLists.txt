@@ -89,3 +89,47 @@ add_test(NAME test_palette COMMAND test_palette)
 add_executable(test_e2e test_e2e.c)
 target_link_libraries(test_e2e PRIVATE videocodex)
 add_test(NAME test_e2e COMMAND test_e2e)
+
+add_executable(test_timd test_timd.c)
+target_link_libraries(test_timd PRIVATE videocodex)
+add_test(NAME test_timd COMMAND test_timd)
+
+add_executable(test_sbt test_sbt.c)
+target_link_libraries(test_sbt PRIVATE videocodex)
+add_test(NAME test_sbt COMMAND test_sbt)
+
+add_executable(test_isp test_isp.c)
+target_link_libraries(test_isp PRIVATE videocodex)
+add_test(NAME test_isp COMMAND test_isp)
+
+add_executable(test_lmcs test_lmcs.c)
+target_link_libraries(test_lmcs PRIVATE videocodex)
+add_test(NAME test_lmcs COMMAND test_lmcs)
+
+add_executable(test_ciip test_ciip.c)
+target_link_libraries(test_ciip PRIVATE videocodex)
+add_test(NAME test_ciip COMMAND test_ciip)
+
+add_executable(test_bcw test_bcw.c)
+target_link_libraries(test_bcw PRIVATE videocodex)
+add_test(NAME test_bcw COMMAND test_bcw)
+
+add_executable(test_nn_filter test_nn_filter.c)
+target_link_libraries(test_nn_filter PRIVATE videocodex)
+add_test(NAME test_nn_filter COMMAND test_nn_filter)
+
+add_executable(test_nn_intra test_nn_intra.c)
+target_link_libraries(test_nn_intra PRIVATE videocodex)
+add_test(NAME test_nn_intra COMMAND test_nn_intra)
+
+add_executable(test_nvrc test_nvrc.c)
+target_link_libraries(test_nvrc PRIVATE videocodex)
+add_test(NAME test_nvrc COMMAND test_nvrc)
+
+add_executable(test_neural_wrap test_neural_wrap.c)
+target_link_libraries(test_neural_wrap PRIVATE videocodex)
+add_test(NAME test_neural_wrap COMMAND test_neural_wrap)
+
+add_executable(test_diffusion test_diffusion.c)
+target_link_libraries(test_diffusion PRIVATE videocodex)
+add_test(NAME test_diffusion COMMAND test_diffusion)

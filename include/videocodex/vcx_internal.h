@@ -521,6 +521,232 @@ int vcx_palette_distortion(const uint8_t *src, int stride,
                              const uint8_t *palette, int palette_size,
                              const uint8_t *index_map);
 
+/* ---- TIMD (Template-based Intra Mode Derivation) ---- */
+
+int vcx_timd_satd_4x4(const uint8_t *src, const uint8_t *pred, int stride);
+
+int vcx_timd_derive_mode(const uint8_t *recon, int stride,
+                          int x, int y, int width, int height,
+                          int frame_width, int frame_height);
+
+int vcx_timd_refine_mode(const uint8_t *recon, int stride,
+                          int x, int y, int width, int height,
+                          int frame_width, int frame_height, int coarse_mode);
+
+/* ---- Subblock Transform (SBT) ---- */
+
+#define VCX_SBT_NONE          0
+#define VCX_SBT_HALF_HORZ     1
+#define VCX_SBT_HALF_VERT     2
+#define VCX_SBT_QUARTER_HORZ  3
+#define VCX_SBT_QUARTER_VERT  4
+
+int  vcx_sbt_allowed(int width, int height);
+void vcx_sbt_get_region(int sbt, int width, int height, int pos_flag,
+                         int *sub_x, int *sub_y, int *sub_w, int *sub_h);
+void vcx_sbt_apply(const int16_t *residual, int16_t *coeff,
+                    int width, int height, int sbt, int pos_flag);
+int  vcx_sbt_choose(const int16_t *residual, int width, int height, double lambda);
+
+/* ---- Intra Sub-Partitions (ISP) ---- */
+
+#define VCX_ISP_NONE  0
+#define VCX_ISP_HORZ  1
+#define VCX_ISP_VERT  2
+
+int    vcx_isp_allowed(int width, int height, int intra_mode);
+int    vcx_isp_num_parts(int isp_mode, int width, int height);
+void   vcx_isp_get_subpart(int isp_mode, int part_idx, int num_parts,
+                            int width, int height,
+                            int *sub_x, int *sub_y, int *sub_w, int *sub_h);
+void   vcx_isp_encode_block(const uint8_t *src, int src_stride,
+                              uint8_t *recon, int recon_stride,
+                              int width, int height,
+                              int intra_mode, int isp_mode);
+double vcx_isp_rd_cost(const uint8_t *src, int src_stride,
+                        int width, int height,
+                        int intra_mode, int isp_mode);
+
+/* ---- LMCS (Luma Mapping with Chroma Scaling) ---- */
+
+typedef struct {
+    int num_pieces;
+    int input_pivot[17];
+    int mapped_pivot[17];
+    uint8_t fwd_lut[256];
+    uint8_t inv_lut[256];
+    int chroma_scale_coeff[16];
+} vcx_lmcs_params;
+
+void vcx_lmcs_init_default(vcx_lmcs_params *p);
+void vcx_lmcs_build_lut(vcx_lmcs_params *p);
+void vcx_lmcs_fwd_map(const uint8_t *src, uint8_t *dst,
+                       int stride, int width, int height,
+                       const vcx_lmcs_params *p);
+void vcx_lmcs_inv_map(const uint8_t *src, uint8_t *dst,
+                       int stride, int width, int height,
+                       const vcx_lmcs_params *p);
+void vcx_lmcs_scale_chroma(int16_t *chroma_res, int width, int height,
+                             int luma_avg, const vcx_lmcs_params *p);
+void vcx_lmcs_derive(const uint8_t *src, int stride,
+                      int width, int height, vcx_lmcs_params *p);
+
+/* ---- CIIP (Combined Inter-Intra Prediction) ---- */
+
+int    vcx_ciip_allowed(int width, int height, int is_bi_pred);
+void   vcx_ciip_weight(int width, int height, uint8_t *weight_map);
+void   vcx_ciip_blend(const uint8_t *inter_pred, const uint8_t *intra_pred,
+                       uint8_t *output, int stride, int width, int height,
+                       const uint8_t *weight_map);
+void   vcx_ciip_predict(const uint8_t *ref, int ref_stride,
+                          const uint8_t *above, const uint8_t *left,
+                          uint8_t *output, int stride, int width, int height,
+                          vcx_mv mv, int ref_width, int ref_height);
+double vcx_ciip_rd_cost(const uint8_t *src, int src_stride,
+                         const uint8_t *ref, int ref_stride,
+                         const uint8_t *above, const uint8_t *left,
+                         int width, int height,
+                         vcx_mv mv, int ref_width, int ref_height);
+
+/* ---- BCW (Bi-prediction with CU-level Weights) ---- */
+
+#define VCX_BCW_NUM_WEIGHTS 5
+
+int  vcx_bcw_allowed(int width, int height);
+void vcx_bcw_get_weights(int bcw_idx, int *w0, int *w1);
+void vcx_bcw_blend(const uint8_t *pred_l0, const uint8_t *pred_l1,
+                    uint8_t *output, int stride, int width, int height,
+                    int bcw_idx);
+int  vcx_bcw_choose(const uint8_t *src, int src_stride,
+                     const uint8_t *pred_l0, const uint8_t *pred_l1,
+                     int stride, int width, int height);
+void vcx_bcw_predict(const uint8_t *ref_l0, int ref_l0_stride,
+                      const uint8_t *ref_l1, int ref_l1_stride,
+                      uint8_t *output, int stride, int width, int height,
+                      vcx_mv mv_l0, vcx_mv mv_l1,
+                      int ref_width, int ref_height, int bcw_idx);
+
+/* ---- NN In-Loop Filter ---- */
+
+#define VCX_NN_FILTER_CHANNELS 8
+#define VCX_NN_FILTER_KERNEL   3
+
+typedef struct {
+    int16_t weights[VCX_NN_FILTER_CHANNELS][VCX_NN_FILTER_KERNEL][VCX_NN_FILTER_KERNEL];
+    int16_t bias[VCX_NN_FILTER_CHANNELS];
+} vcx_nn_conv_layer;
+
+typedef struct {
+    vcx_nn_conv_layer conv1;
+    vcx_nn_conv_layer conv2;
+    vcx_nn_conv_layer conv3;
+} vcx_nn_filter_model;
+
+void   vcx_nn_filter_init(vcx_nn_filter_model *model);
+void   vcx_nn_filter_apply(const uint8_t *input, uint8_t *output,
+                            int stride, int width, int height,
+                            const vcx_nn_filter_model *model);
+double vcx_nn_filter_quality(const uint8_t *orig, const uint8_t *filtered,
+                              const uint8_t *unfiltered, int stride,
+                              int width, int height);
+
+/* ---- NN Intra Prediction ---- */
+
+#define VCX_NN_INTRA_HIDDEN     32
+#define VCX_NN_INTRA_MAX_INPUT  32
+#define VCX_NN_INTRA_MAX_OUTPUT 64
+
+typedef struct {
+    int16_t w1[VCX_NN_INTRA_HIDDEN][VCX_NN_INTRA_MAX_INPUT];
+    int16_t b1[VCX_NN_INTRA_HIDDEN];
+    int16_t w2[VCX_NN_INTRA_MAX_OUTPUT][VCX_NN_INTRA_HIDDEN];
+    int16_t b2[VCX_NN_INTRA_MAX_OUTPUT];
+} vcx_nn_intra_model;
+
+void   vcx_nn_intra_init(vcx_nn_intra_model *model);
+void   vcx_nn_intra_predict(const uint8_t *above, const uint8_t *left,
+                              uint8_t *dst, int stride, int size,
+                              const vcx_nn_intra_model *model);
+double vcx_nn_intra_cost(const uint8_t *src, int src_stride,
+                          const uint8_t *above, const uint8_t *left,
+                          int size, const vcx_nn_intra_model *model);
+int    vcx_nn_intra_decide(const uint8_t *src, int src_stride,
+                            const uint8_t *above, const uint8_t *left,
+                            int size, const vcx_nn_intra_model *model,
+                            double *nn_cost);
+
+/* ---- NVRC (Neural Video Representation Compression) ---- */
+
+#define VCX_NVRC_HIDDEN          16
+#define VCX_NVRC_FOURIER_FEATURES 8
+
+typedef struct {
+    float freq[VCX_NVRC_FOURIER_FEATURES];
+    float w1[VCX_NVRC_HIDDEN][VCX_NVRC_FOURIER_FEATURES * 4];
+    float b1[VCX_NVRC_HIDDEN];
+    float w2[VCX_NVRC_HIDDEN][VCX_NVRC_HIDDEN];
+    float b2[VCX_NVRC_HIDDEN];
+    float w3[VCX_NVRC_HIDDEN];
+    float b3;
+} vcx_nvrc_model;
+
+void   vcx_nvrc_init(vcx_nvrc_model *model);
+float  vcx_nvrc_infer(const vcx_nvrc_model *model, float x, float y);
+void   vcx_nvrc_render(const vcx_nvrc_model *model, uint8_t *dst,
+                        int stride, int width, int height);
+void   vcx_nvrc_fit(vcx_nvrc_model *model, const uint8_t *src,
+                     int stride, int width, int height, int iterations);
+double vcx_nvrc_psnr(const vcx_nvrc_model *model, const uint8_t *src,
+                      int stride, int width, int height);
+
+/* ---- Neural Wrapping ---- */
+
+#define VCX_NW_LUT_SIZE        256
+#define VCX_NW_NUM_CTRL_POINTS 8
+
+typedef struct {
+    float ctrl_input[VCX_NW_NUM_CTRL_POINTS];
+    float ctrl_output[VCX_NW_NUM_CTRL_POINTS];
+    uint8_t fwd_lut[VCX_NW_LUT_SIZE];
+    uint8_t inv_lut[VCX_NW_LUT_SIZE];
+    float spatial_sigma;
+    float contrast_gain;
+} vcx_neural_wrap;
+
+void   vcx_nw_init_default(vcx_neural_wrap *nw);
+void   vcx_nw_build_lut(vcx_neural_wrap *nw);
+void   vcx_nw_forward(const uint8_t *src, uint8_t *dst, int stride,
+                       int width, int height, const vcx_neural_wrap *nw);
+void   vcx_nw_inverse(const uint8_t *src, uint8_t *dst, int stride,
+                       int width, int height, const vcx_neural_wrap *nw);
+void   vcx_nw_adapt(vcx_neural_wrap *nw, const uint8_t *src, int stride,
+                     int width, int height);
+double vcx_nw_perceptual_distortion(const uint8_t *orig, const uint8_t *recon,
+                                     int stride, int width, int height,
+                                     const vcx_neural_wrap *nw);
+
+/* ---- Diffusion-based Compression ---- */
+
+#define VCX_DIFF_MAX_STEPS   20
+#define VCX_DIFF_NOISE_SCALE 50
+
+typedef struct {
+    int      num_steps;
+    float    noise_schedule[VCX_DIFF_MAX_STEPS];
+    float    step_size;
+    uint32_t seed;
+} vcx_diffusion_params;
+
+void   vcx_diff_init(vcx_diffusion_params *params);
+void   vcx_diff_encode(const uint8_t *src, int stride, int width, int height,
+                        uint8_t *seed_data, int *seed_size,
+                        const vcx_diffusion_params *params);
+void   vcx_diff_decode(const uint8_t *seed_data, int seed_w, int seed_h,
+                        uint8_t *output, int stride, int width, int height,
+                        const vcx_diffusion_params *params);
+double vcx_diff_quality(const uint8_t *orig, const uint8_t *recon,
+                         int stride, int width, int height);
+
 /* ---- Memory helpers ---- */
 
 static inline void *vcx_malloc(size_t size)

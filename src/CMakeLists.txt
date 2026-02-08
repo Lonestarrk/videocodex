@@ -13,6 +13,7 @@ set(VCX_CORE_SOURCES
     filter/sao.c
     filter/alf.c
     filter/grain.c
+    filter/nn_filter.c
     bitstream/bs.c
 )
 
@@ -32,6 +33,16 @@ set(VCX_ENCODER_SOURCES
     encoder/perceptual.c
     encoder/ibc.c
     encoder/palette.c
+    encoder/timd.c
+    encoder/sbt.c
+    encoder/isp.c
+    encoder/lmcs.c
+    encoder/ciip.c
+    encoder/bcw.c
+    encoder/nn_intra.c
+    encoder/nvrc.c
+    encoder/neural_wrap.c
+    encoder/diffusion.c
 )
 
 set(VCX_DECODER_SOURCES
